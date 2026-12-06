@@ -1,13 +1,13 @@
 {
-  "originHash" : "9dd545cc484b2ff3c1322d0380e8535b336fe0e037c98162167d3c85d610ae3d",
+  "originHash" : "d5c1c36fc4bd60f509a01b8b93657feb13f337e741f7c8522bdf90bc50bf6b8e",
   "pins" : [
     {
       "identity" : "swift-midi-file",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/arraypress/swift-midi-file.git",
       "state" : {
-        "revision" : "fd67bce1a1da1c898df1ce0a37755c55d97e8497",
-        "version" : "0.4.0"
+        "revision" : "f9fe138f27873f084c926a53f397fb93254bcf70",
+        "version" : "0.5.0"
       }
     },
     {
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/arraypress/swift-music-analysis.git",
       "state" : {
-        "revision" : "935f487986f10577abcf584132e9f010e647a5d2",
-        "version" : "0.3.0"
+        "revision" : "c0a96bc86081a3af29ec14b1eeeaabd00a0b8630",
+        "version" : "0.5.0"
       }
     }
   ],
