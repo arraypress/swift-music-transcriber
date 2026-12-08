@@ -7,7 +7,7 @@ re-derivation would get wrong.
 
 ## Build & test
 ```bash
-swift build && swift test                     # 49 tests, golden fixtures, no model (parity and piano-model tests skip without assets)
+swift build && swift test                     # 53 tests, golden fixtures, no model (parity and piano-model tests skip without assets)
 SCRIBE_MODEL=~/Library/Application\ Support/scribe/models swift test   # + end-to-end parity
 ```
 The end-to-end test needs a **medium fp32** asset and reproduces upstream's decode
@@ -105,34 +105,39 @@ the CLI's `--leading-ties`. Fixture tests that record upstream's event stream
 pass `.drop` explicitly. Verify the raw prologue with a `tokenObserver` if in
 doubt; a chunk-0 prompt is empty, the tokens start with the tie set.
 
-## Piano engine (0.6.0): ByteDance piano transcription, upstream's events exactly
-`Tools/export_piano.py` → `scribe-piano-float32.aimodel` (136 MB, Apache 2.0).
-Kong et al. 2020, checkpoint note_F1=0.9677_pedal_F1=0.9186, 43M params.
-- **Core AI has no GRU/LSTM op.** `aten.gru.input` decomposes to an unrolled
-  graph (9,644 ops for a toy; ~770k at 16 recurrences × 1001 frames). So the
-  asset carries the conv trunks (`trunk`) and every recurrent/head weight as a
-  flat vector (`parameters`, 21M floats, fixed order documented in the script),
-  and `Support/GRU.swift` runs the biGRUs on Accelerate (vDSP_mmul, weights
-  pre-transposed at parse; PyTorch gate order r, z, n). 112 dB vs PyTorch on
-  upstream's own activations; trunk 155 dB through the GPU; outputs 123–147 dB.
-- Front end: torchlibrosa — power spectrum, 229 Slaney mels 30–8000 Hz WITH
-  librosa's `norm="slaney"` (2/bandwidth), 10·log10(max(1e-10, x)); periodic
-  Hann; bn0 is inside the graph. Ten-second segments, 1001 frames, exactly.
-- Segmentation is upstream's: pad to a multiple of 10 s, hop 5 s; `deframe`
-  keeps one segment whole (1001 frames) but for N>1 drops each segment's last
-  frame and stitches 750 / 500… / 750 → 500N + 500 frames. Not truncated.
-- Post-processing is a line-for-line port INCLUDING Python's `if bgn:` (frame 0
-  is falsy → a note at frame 0 never starts). Regression shift formula, the
-  6-second cap, pedal "10 frames after quiet". Events identical to upstream on
-  both reference clips (166/9 and 106/18 events, times within 0.001 ms).
-- The MIDI side is ours: velocity per note (`TranscribedNote.velocity`, 100 for
-  MuScriptor), sustain as controller 64 (`swift-midi-file` 0.4.0 added control
-  changes), same tempo grid handling via `TempoResolver` (shared with the
-  MuScriptor path). Upstream's own writer is 120 BPM / 384 tpq; not copied.
-- Fixture names cannot contain dots before the extension (`Fixture.url` splits
-  on the first dot): `frame_trunk_0.f32`, not `frame_model.trunk_0.f32`.
+## Piano engine (0.7.0): Transkun V2, upstream's events exactly
+`Tools/export_transkun.py` → `scribe-piano-transkun-float32.aimodel` (54 MB, MIT). Replaced
+ByteDance (0.6.0) outright: on 6 MAESTRO v3 test pieces onset F1 .982 vs .973, onset+offset
+(pedal-extended) .933 vs .863, pedal on+off .794 vs .717. The checkpoint is the README's
+"Transkun V2" Drive link (`checkpointMSimpler`, trained WITH pedal extension), NOT the pip
+package's 2.0.pt (no extension; scores worse on MAESTRO's convention).
+- Graph: `backbone` features [1,691,229,6] → ctx, q (÷√128), k [90,691,128], diag [90,691].
+  Exported unmodified (only `useGradientCheckpoint = False`); 133–146 dB per layer vs PyTorch
+  on the GPU. The T×T score matrix never leaves the host: S[b→e] = (q_e·k_b)·(e−b), diag on the
+  diagonal; upstream's skip ("noise") score is diag·0, always zero.
+- Front end in Swift (`TranskunFrontEnd`): 44.1 kHz, STEREO kept — power is averaged over the
+  channels AFTER the FFT, so a mono mix is wrong. Gain normalisation is over the FRAMED tensor
+  (overlapping frames, half-window zero pad left), unbiased std, per segment. rfft is
+  orthonormal (÷64). Windows (Hann + 5 learned Gaussians) and the HTK mel bank come from the
+  asset's `parameters`, not formulas. vDSP zrop gives 2·X with DC/Nyquist packed.
+- Decoding: upstream's `viterbiBackward` per track (90: sustain −64, soft −67, 88 keys); skip
+  wins ties. Segments 16 s every 8 s (step 345 frames), 8 s padding both sides, decode of
+  segment n+1 forced to start at each track's lastP − 345. `lastFrameIdx` is 689 though T is
+  691. Stitching (`Stitcher`) is mergeIncompleteEvent + resolveOverlapping, line for line.
+- Velocity is argmax (“hamming”); onset/offset shift is the ContinuousBernoulli MEAN of the
+  refinement logits (torch's formula incl. the Taylor branch at p∈(0.499,0.501]) → (m−0.5)/0.99.
+- Pedals: `PedalEvent.controller` 64 or 67 (soft pedal is new); MIDI value 127/0. Upstream
+  writes the predicted velocity as the CC value; it was 127 for every pedal on MAESTRO.
+- 48 kHz input is resampled with the library's julius-style `Resampler`, upstream uses soxr;
+  the 2 of 6 MAESTRO pieces at 48 kHz still matched note for note.
+- Parity: 10,678/10,678 notes and every pedal identical to Python (CPU) on the 6 pieces;
+  `PianoTests` hold each segment's decode and the end-to-end events to upstream within 1e-4 s.
+- Time is the backbone on the GPU (~0.5–1 s a segment when another job shares the GPU); the
+  next segment's backbone runs while the current one decodes.
 
 ## Fixtures and parity
+Fixture names cannot contain dots before the extension (`Fixture.url` splits on the first dot):
+`ctx_1_sustain.f32`, not `ctx.1.sustain.f32`. `Tools/transkun_fixtures.py` regenerates `Fixtures/Piano`.
 `Tools/dump_fixtures.py` regenerates `Tests/.../Fixtures` from a muscriptor
 checkout (mel pair through the checkpoint's own window and bank);
 `Tools/reference_tokens.py --write-wav` records upstream's per-chunk tokens

@@ -74,13 +74,19 @@ public struct Resampler: Sendable {
         let positions = (padded.count - taps) / old + 1
         let outputLength = Int(Double(new) * Double(x.count) / Double(old))
         var y = [Float](repeating: 0, count: positions * new)
+        // Phases write disjoint outputs, so they run in parallel; every output is
+        // the same single dot product either way.
+        let kernels = self.kernels, new = self.new, old = self.old
         padded.withUnsafeBufferPointer { p in
-            for i in 0..<new {
-                kernels[i].withUnsafeBufferPointer { k in
-                    for j in 0..<positions {
-                        var dot: Float = 0
-                        vDSP_dotpr(p.baseAddress! + j * old, 1, k.baseAddress!, 1, &dot, vDSP_Length(taps))
-                        y[j * new + i] = dot
+            y.withUnsafeMutableBufferPointer { out in
+                let input = p.baseAddress!, base = out.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: new) { i in
+                    kernels[i].withUnsafeBufferPointer { k in
+                        for j in 0..<positions {
+                            var dot: Float = 0
+                            vDSP_dotpr(input + j * old, 1, k.baseAddress!, 1, &dot, vDSP_Length(taps))
+                            base[j * new + i] = dot
+                        }
                     }
                 }
             }

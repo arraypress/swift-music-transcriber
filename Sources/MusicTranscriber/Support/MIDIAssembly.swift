@@ -95,11 +95,18 @@ public enum MIDIAssembly {
                     track.note(n.pitch, atBeat: Double(start) * tickBeat,
                                lasting: Double(end - start) * tickBeat, velocity: n.velocity)
                 }
-                // Sustain rides with the piano: the same lag correction and shift as its notes.
+                // Pedals ride with the piano: the same lag correction and shift as its notes.
                 if program == pianoProgram {
                     for p in pedals {
-                        track.sustain(down: true, atBeat: Double(ticks(max(0, p.onset - delay) + offset)) * tickBeat)
-                        track.sustain(down: false, atBeat: Double(ticks(max(0, p.offset - delay) + offset)) * tickBeat)
+                        let down = Double(ticks(max(0, p.onset - delay) + offset)) * tickBeat
+                        let up = Double(ticks(max(0, p.offset - delay) + offset)) * tickBeat
+                        if p.controller == PedalEvent.sustain {
+                            track.sustain(down: true, atBeat: down)
+                            track.sustain(down: false, atBeat: up)
+                        } else {
+                            track.controlChange(p.controller, value: 127, atBeat: down)
+                            track.controlChange(p.controller, value: 0, atBeat: up)
+                        }
                     }
                 }
             }

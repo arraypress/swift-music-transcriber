@@ -16,6 +16,29 @@ public enum AudioLoader {
 
     /// Mono samples at `sampleRate`, the model's 16 kHz by default.
     public static func load(_ url: URL, sampleRate target: Int = MelSpectrogram.sampleRate) throws -> [Float] {
+        let (channels, rate) = try loadChannels(url)
+        return mono(channels, rate: rate, to: target)
+    }
+
+    /// The channels averaged (summed in channel order, then scaled, as before) and
+    /// resampled from `rate` to `target`.
+    public static func mono(_ channels: [[Float]], rate: Int, to target: Int = MelSpectrogram.sampleRate) -> [Float] {
+        var mono = channels[0]
+        for c in 1..<max(channels.count, 1) {
+            let channel = channels[c]
+            for i in mono.indices { mono[i] += channel[i] }
+        }
+        if channels.count > 1 {
+            let scale = 1 / Float(channels.count)
+            for i in mono.indices { mono[i] *= scale }
+        }
+        guard rate != target else { return mono }
+        return Resampler(from: rate, to: target).resample(mono)
+    }
+
+    /// Every channel at the file's own rate, as decoded (16-bit PCM becomes
+    /// x / 32768, the same values upstream's int16 / 2¹⁵ gives).
+    public static func loadChannels(_ url: URL) throws -> (channels: [[Float]], sampleRate: Int) {
         let file: AVAudioFile
         do {
             file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
@@ -31,8 +54,8 @@ public enum AudioLoader {
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
             throw MusicTranscriberError.audioUnreadable("\(url.lastPathComponent): cannot allocate a buffer")
         }
-        var mono: [Float] = []
-        mono.reserveCapacity(Int(max(file.length, 0)))
+        var channels = [[Float]](repeating: [], count: channelCount)
+        for c in 0..<channelCount { channels[c].reserveCapacity(Int(max(file.length, 0))) }
         while true {
             do { try file.read(into: buffer, frameCount: capacity) } catch let error as NSError {
                 // kAudioFileEndOfFileError: a read at the true end of the data, which
@@ -42,26 +65,17 @@ public enum AudioLoader {
             }
             let count = Int(buffer.frameLength)
             if count == 0 { break }
-            guard let channels = buffer.floatChannelData else {
+            guard let data = buffer.floatChannelData else {
                 throw MusicTranscriberError.audioUnreadable("\(url.lastPathComponent): not float PCM")
             }
-            let base = mono.count
-            mono.append(contentsOf: [Float](repeating: 0, count: count))
             for c in 0..<channelCount {
-                let channel = channels[c]
-                for i in 0..<count { mono[base + i] += channel[i] }
+                channels[c].append(contentsOf: UnsafeBufferPointer(start: data[c], count: count))
             }
         }
-        guard !mono.isEmpty else {
+        guard channelCount > 0, !channels[0].isEmpty else {
             throw MusicTranscriberError.audioUnreadable("\(url.lastPathComponent) is empty")
         }
-        if channelCount > 1 {
-            let scale = 1 / Float(channelCount)
-            for i in mono.indices { mono[i] *= scale }
-        }
-        let rate = Int(format.sampleRate.rounded())
-        guard rate != target else { return mono }
-        return Resampler(from: rate, to: target).resample(mono)
+        return (channels, Int(format.sampleRate.rounded()))
     }
 
     /// Split 16 kHz mono samples into 5-second chunks; the last is short and the

@@ -4,31 +4,21 @@
 //
 //  Created by David Sherlock on 2026.
 //
-//  The piano engine against upstream's own numbers on a real piano loop:
-//  the front end, the GRU arithmetic, the trunk through Core AI, one segment's
-//  seven outputs, the post-processor on upstream's outputs, and the events end
-//  to end. Model-backed tests skip when no piano asset is installed.
+//  The piano engine (Transkun V2) against upstream's own numbers, recorded
+//  by Tools/transkun_fixtures.py on a 17-second stereo clip (five segments):
+//  the CRF decoding, the refinement read-out and the segment stitching need
+//  no model; the front end, the backbone through Core AI, each segment's
+//  decode and the events end to end skip when no piano asset is installed.
 //
 
+import MIDIFileKit
 import XCTest
 @testable import MusicTranscriber
 
 final class PianoTests: XCTestCase {
 
-    struct Events: Decodable {
-        struct Note: Decodable { let onset_time: Float; let offset_time: Float; let midi_note: Int; let velocity: Int }
-        struct Pedal: Decodable { let onset_time: Float; let offset_time: Float }
-        let notes: [Note]; let pedals: [Pedal]; let audio_len: Int
-    }
-
-    private func floats(_ name: String) throws -> [Float] { try Fixture.floats("Piano/\(name)") }
-
-    private func upstreamOutputs() throws -> PianoPostprocessing.Outputs {
-        PianoPostprocessing.Outputs(frames: 1001,
-                                    regOnset: try floats("reg_onset_output.f32"), regOffset: try floats("reg_offset_output.f32"),
-                                    frame: try floats("frame_output.f32"), velocity: try floats("velocity_output.f32"),
-                                    pedalOnset: try floats("reg_pedal_onset_output.f32"), pedalOffset: try floats("reg_pedal_offset_output.f32"),
-                                    pedalFrame: try floats("pedal_frame_output.f32"))
+    private func json(_ name: String) throws -> Any {
+        try JSONSerialization.jsonObject(with: Data(contentsOf: try Fixture.url("Piano/\(name)")))
     }
 
     private func loadPiano() async throws -> PianoTranscriber {
@@ -37,105 +27,155 @@ final class PianoTests: XCTestCase {
         return try await PianoTranscriber(contentsOf: url)
     }
 
-    private func segmentSamples() throws -> [Float] {
-        var samples = try AudioLoader.load(try Fixture.url("Piano/audio_16k.wav"))
-        XCTAssertLessThanOrEqual(samples.count, PianoFrontEnd.segmentSamples)
-        samples.append(contentsOf: [Float](repeating: 0, count: PianoFrontEnd.segmentSamples - samples.count))
-        return samples
+    /// `[start, end, pitch, velocity, hasOnset?, hasOffset?]` rows as notes.
+    private func notes(_ rows: [[Any]]) -> [PianoNote] {
+        rows.map { r in
+            PianoNote(start: (r[0] as! NSNumber).doubleValue, end: (r[1] as! NSNumber).doubleValue,
+                      pitch: (r[2] as! NSNumber).intValue, velocity: (r[3] as! NSNumber).intValue,
+                      hasOnset: r.count > 4 ? (r[4] as! Bool) : true, hasOffset: r.count > 5 ? (r[5] as! Bool) : true)
+        }
+    }
+
+    private func segments() throws -> [(forced: [Int], events: [PianoNote], lastP: [Int])] {
+        let root = try json("segments.json") as! [String: Any]
+        return (root["segments"] as! [[String: Any]]).map {
+            ($0["forced"] as! [Int], notes($0["events"] as! [[Any]]), $0["lastP"] as! [Int])
+        }
+    }
+
+    private func assertSame(_ ours: [PianoNote], _ theirs: [PianoNote], tolerance: Double, _ label: String,
+                            file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(ours.count, theirs.count, "\(label): event count", file: file, line: line)
+        var worst = 0.0
+        for (a, b) in zip(ours, theirs) {
+            XCTAssertEqual(a.pitch, b.pitch, "\(label): pitch at \(b.start)", file: file, line: line)
+            XCTAssertEqual(a.velocity, b.velocity, "\(label): velocity of \(b.pitch) at \(b.start)", file: file, line: line)
+            XCTAssertEqual(a.hasOnset, b.hasOnset, file: file, line: line)
+            XCTAssertEqual(a.hasOffset, b.hasOffset, file: file, line: line)
+            worst = max(worst, abs(a.start - b.start), abs(a.end - b.end))
+        }
+        print("PIANO \(label): \(ours.count) events, worst timing difference \(worst * 1000) ms")
+        XCTAssertLessThan(worst, tolerance, label, file: file, line: line)
     }
 
     // MARK: - No model needed
 
-    func testFrontEndMatchesUpstream() throws {
-        let reference = try floats("logmel_0.f32")
-        let ours = PianoFrontEnd().logMel(segment: try segmentSamples())
-        XCTAssertEqual(ours.count, reference.count)
-        let psnr = Fixture.psnr(reference, ours)
-        XCTAssertGreaterThan(psnr, 90, "PSNR \(psnr) dB")
+    func testSemiCRFMatchesUpstreamViterbi() throws {
+        let root = try json("crf.json") as! [String: Any]
+        let t = root["frames"] as! Int
+        let starts = root["starts"] as! [Int]
+        let scores = (root["scores"] as! [NSNumber]).map(\.floatValue)
+        let diagonal = (root["diagonal"] as! [NSNumber]).map(\.floatValue)
+        let expected = root["paths"] as! [[[Int]]]
+        for (s, start) in starts.enumerated() {
+            let path = scores.withUnsafeBufferPointer {
+                SemiCRF.decode(scores: $0.baseAddress! + s * t * t, diagonal: Array(diagonal[(s * t)..<((s + 1) * t)]), frames: t, start: start)
+            }
+            XCTAssertEqual(path.map { [$0.0, $0.1] }, expected[s], "track \(s) from \(start)")
+        }
     }
 
-    func testGRUMatchesPyTorch() throws {
-        let p = try floats("tiny_gru_parameters.f32")
-        var cursor = 0
-        let head = GRUHead.parse(p, cursor: &cursor, layers: 2, inputSize: 16, hidden: 8, classes: 3)
-        XCTAssertEqual(cursor, p.count)
-        let out = head.run(try floats("tiny_gru_input.f32"), frames: 37)
-        let reference = try floats("tiny_gru_output.f32")
-        var worst: Float = 0
-        for i in out.indices { worst = max(worst, abs(out[i] - reference[i])) }
-        XCTAssertLessThan(worst, 1e-5, "max |diff| \(worst)")
+    func testRefinementMatchesTorch() throws {
+        let root = try json("refinement.json") as! [String: Any]
+        let logits = (root["logits"] as! [NSNumber]).map(\.floatValue)
+        let shifts = (root["shift"] as! [NSNumber]).map(\.floatValue)
+        for (x, y) in zip(logits, shifts) {
+            XCTAssertEqual(PianoTranscriber.refinement(x), y, accuracy: 2e-6, "logit \(x)")
+        }
     }
 
-    func testPostprocessorReproducesUpstreamEvents() throws {
-        let expected = try Fixture.json("Piano/events.json", as: Events.self)
-        let (notes, pedals) = PianoPostprocessing.events(from: try upstreamOutputs())
-        XCTAssertEqual(notes.count, expected.notes.count)
-        XCTAssertEqual(pedals.count, expected.pedals.count)
-        for (n, e) in zip(notes, expected.notes) {
-            XCTAssertEqual(n.midiNote, e.midi_note); XCTAssertEqual(n.velocity, e.velocity)
-            XCTAssertEqual(n.onset, e.onset_time, accuracy: 1e-6); XCTAssertEqual(n.offset, e.offset_time, accuracy: 1e-6)
+    /// Upstream's per-segment events through our stitching give upstream's final events, exactly.
+    func testStitchingMatchesUpstream() throws {
+        let expected = notes(try json("events.json") as! [[Any]])
+        var stitcher = PianoTranscriber.Stitcher()
+        let step = 345 * 1024
+        for (i, segment) in try segments().enumerated() {
+            stitcher.add(segment.events, beginTime: Double(i * step) / 44_100 - 8)
         }
-        for (p, e) in zip(pedals, expected.pedals) {
-            XCTAssertEqual(p.onset, e.onset_time, accuracy: 1e-6); XCTAssertEqual(p.offset, e.offset_time, accuracy: 1e-6)
-        }
+        assertSame(stitcher.finish(), expected, tolerance: 1e-12, "stitching")
+    }
+
+    func testResolveOverlappingCutsAtTheNextOnset() {
+        let notes = [PianoNote(start: 0, end: 2, pitch: 60, velocity: 80), PianoNote(start: 1, end: 3, pitch: 60, velocity: 70),
+                     PianoNote(start: 1, end: 1, pitch: 62, velocity: 70)]
+        let resolved = PianoTranscriber.resolveOverlapping(notes)
+        XCTAssertEqual(resolved.map(\.end), [1, 3])
+    }
+
+    func testPedalsWriteTheirControllers() throws {
+        let file = MIDIAssembly.file(notes: [TranscribedNote(pitch: 60, onset: 0, offset: 1, instrument: "acoustic_piano", program: 0, isDrum: false)],
+                                     grid: nil, pedals: [PedalEvent(onset: 0.5, offset: 1), PedalEvent(onset: 0.25, offset: 0.75, controller: PedalEvent.soft)])
+        let read = try MIDIReader.read(try MIDIWriter.data(for: file))
+        let changes = read.controlChanges.map { [$0.controller, $0.value] }
+        XCTAssertEqual(changes, [[67, 127], [64, 127], [67, 0], [64, 0]])
+        // JSON written before the soft pedal existed decodes as sustain.
+        let old = try JSONDecoder().decode(PedalEvent.self, from: Data(#"{"onset":1,"offset":2}"#.utf8))
+        XCTAssertEqual(old.controller, PedalEvent.sustain)
     }
 
     // MARK: - Model
 
-    func testTrunkMatchesUpstream() async throws {
-        let piano = try await loadPiano()
-        let trunks = try await piano.trunkFeatures(mel: try floats("logmel_0.f32"))
-        let reference = try floats("frame_trunk_0.f32")
-        let psnr = Fixture.psnr(reference, trunks[0])
-        print("PIANO trunk PSNR \(psnr) dB")
-        XCTAssertGreaterThan(psnr, 60, "trunk PSNR \(psnr) dB")
+    private func clip() throws -> [[Float]] {
+        let (channels, rate) = try AudioLoader.loadChannels(try Fixture.url("Piano/stereo_44k.wav"))
+        XCTAssertEqual(rate, 44_100)
+        XCTAssertEqual(channels.count, 2)
+        return channels
     }
 
-    func testBranchGRUMatchesUpstream() async throws {
-        let piano = try await loadPiano()
-        // Upstream's own trunk output through our GRU: isolates the recurrence from the GPU.
-        let feats = piano.heads[0].features(try floats("frame_trunk_0.f32"), frames: 1001)
-        let reference = try floats("frame_gru_0.f32")
-        let psnr = Fixture.psnr(reference, feats)
-        print("PIANO GRU PSNR \(psnr) dB")
-        XCTAssertGreaterThan(psnr, 80, "GRU PSNR \(psnr) dB")
+    /// Segment 1 of the clip as upstream slices it: 8 s of padding, then a hop of 345 frames.
+    private func segmentOne(_ channels: [[Float]]) -> [[Float]] {
+        let offset = 345 * 1024 - 352_800
+        return channels.map { x in
+            var s = [Float](repeating: 0, count: TranskunFrontEnd.segmentSamples)
+            let n = min(x.count - offset, s.count)
+            for i in 0..<n { s[i] = x[offset + i] }
+            return s
+        }
     }
 
-    func testSegmentOutputsMatchUpstream() async throws {
+    func testFrontEndMatchesUpstream() async throws {
         let piano = try await loadPiano()
-        let ours = try await piano.segmentOutputs(mel: try floats("logmel_0.f32"))
-        for key in ["reg_onset_output", "reg_offset_output", "frame_output", "velocity_output", "reg_pedal_onset_output", "reg_pedal_offset_output", "pedal_frame_output"] {
-            let psnr = Fixture.psnr(try floats("\(key).f32"), ours[key]!)
-            print("PIANO \(key) PSNR \(psnr) dB")
-            XCTAssertGreaterThan(psnr, 50, "\(key) PSNR \(psnr) dB")
+        let ours = piano.frontEnd.features(segment: segmentOne(try clip()))
+        let reference = try Fixture.floats("Piano/features_1.f32")
+        let psnr = Fixture.psnr(reference, Array(ours.prefix(reference.count)))
+        print("PIANO front end PSNR \(psnr) dB")
+        XCTAssertGreaterThan(psnr, 90, "front end PSNR \(psnr) dB")
+    }
+
+    func testBackboneMatchesUpstream() async throws {
+        let piano = try await loadPiano()
+        let outputs = try await piano.backboneOutputs(features: piano.frontEnd.features(segment: segmentOne(try clip())))
+        let diag = Fixture.psnr(try Fixture.floats("Piano/diag_1.f32"), outputs.diag)
+        let ctxReference = try Fixture.floats("Piano/ctx_1_sustain.f32")
+        let ctx = Fixture.psnr(ctxReference, Array(outputs.ctx.prefix(ctxReference.count)))
+        print("PIANO backbone PSNR diag \(diag) dB, sustain ctx \(ctx) dB")
+        XCTAssertGreaterThan(diag, 60)
+        XCTAssertGreaterThan(ctx, 60)
+    }
+
+    /// Every segment decoded from upstream's forced starts gives upstream's events and lastP.
+    func testSegmentDecodesMatchUpstream() async throws {
+        let piano = try await loadPiano()
+        let channels = try clip()
+        let pad = 352_800, step = 345 * 1024
+        for (n, segment) in try segments().enumerated() {
+            let slices = channels.map { x in
+                (0..<TranskunFrontEnd.segmentSamples).map { j -> Float in
+                    let i = n * step - pad + j
+                    return i >= 0 && i < x.count ? x[i] : 0
+                }
+            }
+            let outputs = try await piano.backboneOutputs(features: piano.frontEnd.features(segment: slices))
+            let (events, lastP) = piano.decode(outputs, forcedStart: segment.forced, lastFrameIndex: 689)
+            assertSame(events, segment.events, tolerance: 1e-4, "segment \(n)")
+            XCTAssertEqual(lastP, segment.lastP, "segment \(n) lastP")
         }
     }
 
     func testEventsMatchUpstream() async throws {
-        try await compareEvents(audio: "Piano/audio_16k.wav", events: "Piano/events.json", label: "one segment")
-    }
-
-    /// Seventeen seconds: three overlapping segments, so the stitching is exercised too.
-    func testStitchedEventsMatchUpstream() async throws {
-        try await compareEvents(audio: "Piano/render_audio_16k.wav", events: "Piano/render_events.json", label: "three segments")
-    }
-
-    private func compareEvents(audio: String, events: String, label: String) async throws {
         let piano = try await loadPiano()
-        let expected = try Fixture.json(events, as: Events.self)
-        let samples = try AudioLoader.load(try Fixture.url(audio))
-        XCTAssertEqual(samples.count, expected.audio_len)
-        let (notes, pedals) = try await piano.transcribe(samples16k: samples)
-        print("PIANO events (\(label)): ours \(notes.count) notes / \(pedals.count) pedals, upstream \(expected.notes.count) / \(expected.pedals.count)")
-        XCTAssertEqual(notes.count, expected.notes.count)
-        XCTAssertEqual(pedals.count, expected.pedals.count)
-        var worst: Float = 0
-        for (n, e) in zip(notes, expected.notes) {
-            XCTAssertEqual(n.midiNote, e.midi_note); XCTAssertEqual(n.velocity, e.velocity, "velocity of note \(e.midi_note) at \(e.onset_time)")
-            worst = max(worst, abs(n.onset - e.onset_time), abs(n.offset - e.offset_time))
-        }
-        for (p, e) in zip(pedals, expected.pedals) { worst = max(worst, abs(p.onset - e.onset_time), abs(p.offset - e.offset_time)) }
-        print("PIANO worst timing difference \(worst * 1000) ms")
-        XCTAssertLessThan(worst, 0.001)
+        let expected = notes(try json("events.json") as! [[Any]])
+        let ours = try await piano.transcribe(channels: try clip())
+        assertSame(ours, expected, tolerance: 1e-4, "end to end")
     }
 }

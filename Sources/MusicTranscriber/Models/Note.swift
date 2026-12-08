@@ -56,12 +56,30 @@ public struct TranscribedNote: Hashable, Codable, Sendable {
     public static let minimumDuration = 0.01
 }
 
-/// A sustain-pedal press, from the piano engine: down at ``onset``, up at ``offset``, seconds.
+/// A pedal press from the piano engine: down at ``onset``, up at ``offset``,
+/// seconds. ``controller`` is the MIDI controller it is written as: 64 for the
+/// sustain pedal, 67 for the soft pedal.
 public struct PedalEvent: Hashable, Codable, Sendable {
     public var onset: Double
     public var offset: Double
-    public init(onset: Double, offset: Double) {
+    public var controller: Int
+
+    /// MIDI controller numbers of the pedals the piano engine hears.
+    public static let sustain = 64
+    public static let soft = 67
+
+    public init(onset: Double, offset: Double, controller: Int = PedalEvent.sustain) {
         self.onset = onset
         self.offset = offset
+        self.controller = controller
+    }
+
+    private enum CodingKeys: String, CodingKey { case onset, offset, controller }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        onset = try c.decode(Double.self, forKey: .onset)
+        offset = try c.decode(Double.self, forKey: .offset)
+        controller = try c.decodeIfPresent(Int.self, forKey: .controller) ?? Self.sustain
     }
 }

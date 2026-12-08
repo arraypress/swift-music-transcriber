@@ -27,7 +27,7 @@ public struct Transcription: Codable, Sendable {
     /// could not be detected under best effort.
     public let warnings: [String]
 
-    /// Sustain-pedal presses. Empty except from the piano engine.
+    /// Pedal presses, sustain (CC 64) and soft (CC 67). Empty except from the piano engine.
     public let pedals: [PedalEvent]
 
     /// Seconds of audio.

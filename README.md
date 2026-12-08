@@ -206,37 +206,39 @@ octave F1 0.54 → 0.56. `drop` reproduces upstream's stream exactly.
 
 ## The piano engine
 
-For solo piano there is a second model: **High-resolution Piano Transcription with Pedals**
-(Kong, Li, Song, Hou, Wang — ByteDance, 2020; Apache 2.0; 43M parameters), the one that hears
-what MuScriptor cannot: a velocity for every note and the sustain pedal. `PianoTranscriber`
-loads `scribe-piano-float32.aimodel` (136 MB) and returns notes with velocity plus pedal events;
-`MIDIAssembly` writes them as note velocities and controller 64 on one acoustic-piano track,
-with the same tempo-grid handling as the MuScriptor path. In the CLI: `--engine piano`.
+For solo piano there is a second model: **Transkun V2** (Yujia Yan and Zhiyao Duan, ISMIR 2024;
+MIT; 13.3M parameters), the checkpoint trained on MAESTRO v3 with notes extended by the sustain
+pedal. It hears what MuScriptor cannot: a velocity for every note, the sustain pedal and the soft
+pedal. `PianoTranscriber` loads `scribe-piano-transkun-float32.aimodel` (54 MB) and returns notes
+with velocity plus pedal events; `MIDIAssembly` writes them as note velocities and controllers 64
+and 67 on one acoustic-piano track, with the same tempo-grid handling as the MuScriptor path. In
+the CLI: `--engine piano`.
 
-Core AI has no recurrent op, and this model is half GRU: a decomposed GRU unrolls to about
-770,000 ops at its size. So the asset carries the convolutional trunks as a graph and every
-recurrent and head weight as a flat vector, and the sixteen bidirectional GRUs run in Swift on
-Accelerate. Nothing was re-authored or retrained. Held to upstream's Python on a real piano
-loop and a 17-second, three-segment piece:
+It scores intervals, not frames: a transformer alternating attention over frequency and time
+gives each of 90 tracks (88 keys, two pedals) a query and a key per frame, every candidate
+interval is scored by their inner product, and a semi-Markov CRF picks the best set of
+non-overlapping intervals per track; small MLPs on the chosen intervals give the velocity and a
+sub-frame onset and offset. The asset carries the backbone and the scorer's projection; the
+six-window log-mel front end, the score matrices, the Viterbi decoding, the MLPs and upstream's
+16-second/8-second segment stitching run in Swift on Accelerate. Nothing was re-authored or
+retrained. Held to upstream's Python (PyTorch, CPU) with the same checkpoint:
 
 | stage | result |
 |---|---|
-| trunk through Core AI (GPU) | 155 dB PSNR against upstream's activations |
-| Swift GRU on upstream's own trunk activations | 112 dB against PyTorch |
-| the seven framewise outputs | 123–147 dB |
-| **note and pedal events** | **identical: every note, velocity and pedal, times within 0.001 ms** |
+| backbone through Core AI (GPU), per encoder layer | 133–146 dB PSNR against PyTorch |
+| front end (Swift) | 140 dB |
+| each segment's decode from upstream's forced starts, and the stitched events | identical events and velocities, times within 0.03 ms |
+| **6 MAESTRO v3 test pieces (25 minutes)** | **10,678 of 10,678 notes, every velocity and every pedal press identical** (F1 1.000 at 2 ms) |
 
-The post-processor is a line-for-line port, including a Python quirk (a note starting on the
-very first frame is never emitted), because identical output is the point.
+On those six pieces against MAESTRO's ground truth (mir_eval; offsets with pedal extension):
 
-**What it scores, and what it is for.** On 540 of the General MIDI piano renders above (exact
-truth), the piano engine reaches note F1 **0.87** (bass lines 0.92, pads 0.79) where MuScriptor
-medium reaches 0.95 on the same files. That is the model, not the port — its events are
-upstream's — and it is what a specialist trained on real piano recordings does with a synthesised
-piano. On real piano its published number is 0.968 on MAESTRO. Its velocities correlate 0.53
-with the MIDI velocities of the renders and sit about 20 below them; a GM synthesiser's dynamics
-are not a Disklavier's, so treat that as a floor. Use it when you need velocity and pedal from
-a piano recording; use MuScriptor for everything else, including synthesised piano.
+| | onset F1 | onset + velocity | onset + offset | + velocity | pedal onset + offset |
+|---|---|---|---|---|---|
+| Transkun V2 (this engine) | **0.982** | **0.979** | **0.933** | **0.930** | **0.794** |
+| ByteDance (the 0.6 engine) | 0.973 | 0.961 | 0.863 | 0.854 | 0.717 |
+
+Use it when you need velocity and pedals from a piano recording; use MuScriptor for everything
+else.
 
 ## The model is not bundled
 
